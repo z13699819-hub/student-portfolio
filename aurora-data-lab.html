@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Aurora Data Lab</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<style>
+body{font-family:'Segoe UI',Tahoma,sans-serif;margin:0;padding:20px;background:#f4f7f6;color:#333}
+#container{max-width:1250px;margin:auto;background:#fff;padding:25px;border-radius:8px;box-shadow:0 4px 12px rgba(0,0,0,.1)}
+h1,h2{color:#007bff;border-bottom:2px solid #e9ecef;padding-bottom:10px}
+input,button,select{padding:10px 15px;border:1px solid #ced4da;border-radius:4px;margin:5px 5px 10px 0}
+button{background:#007bff;color:#fff;cursor:pointer;border:none;font-weight:bold}
+button:hover{background:#0056b3} button.green{background:#28a745} button.orange{background:#fd7e14} button.grey{background:#6c757d}
+.card{background:#f8f9fa;border:1px solid #e9ecef;border-radius:6px;padding:20px;margin-bottom:20px}
+table{width:100%;border-collapse:collapse;margin-top:15px}
+th,td{border:1px solid #dee2e6;padding:8px;text-align:left;font-size:13px}
+th{background:#e9ecef;cursor:pointer}
+tr.outlier{background:#ffcccc!important;font-weight:bold}
+tr.selected{background:#cfe2ff!important}
+.badge{display:inline-block;background:#007bff;color:#fff;padding:3px 8px;border-radius:12px;font-size:12px;margin-right:5px}
+#detailBox{background:#fff;border:1px solid #007bff;padding:15px;border-radius:6px;white-space:pre-wrap}
+.chart-wrap{position:relative;height:350px;width:100%}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:15px}
+@media(max-width:800px){.grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div id="container">
+<h1>📊 Aurora Data Lab - Assignment 1 Tool</h1>
+<p>Upload CSV to analyse, clean, and export. Original file is never changed.</p>
+<input type="file" id="csvFile" accept=".csv">
+<div id="summary"></div>
+<div id="analysisSection" style="display:none">
+<div class="card"><h2>T1 - Dataset Overview</h2><div id="overview"></div><div id="colTypes"></div></div>
+<div class="card"><h2>T2 - Search, Sort, Filter</h2>
+<input type="text" id="searchBox" placeholder="Search any text..." oninput="applySearchFilter()">
+<label>Filter Column:</label><select id="filterColumn"></select>
+<input type="text" id="filterValue" placeholder="e.g. > 100 or text">
+<button onclick="applyFilter()">Apply Filter</button>
+<button class="grey" onclick="resetData()">Reset</button>
+<p>Tip: Click any column header to sort. Click any row to see full Description / Notes.</p>
+<p id="filterStatus"></p>
+<div id="detailBox">Click a row to see full details here.</div>
+</div>
+<div class="card"><h2>T3 - Data Quality: Duplicates / Missing / Invalid IDs</h2>
+<div id="quality"></div>
+<button class="orange" onclick="autoFix()">Auto-Fix: Remove Exact Duplicates + Fill Missing Numbers with Median</button>
+<button onclick="showBeforeAfter()">Show Before / After</button>
+<p id="beforeAfter"></p>
+<p><b>Manual Fix:</b> Click a cell to edit it. Every edit is logged in Change Log.</p>
+</div>
+<div class="card"><h2>T4 - Statistics (Population Std Dev)</h2>
+<label>Select Numeric Column:</label><select id="statColumn" onchange="displayStats()"></select>
+<div id="statsOutput"></div>
+<p>Formulas: Mean = Total / Count | Median = middle value | Mode = most frequent | Range = Max - Min | Pop. SD = sqrt( sum((x-mean)^2) / N )</p>
+</div>
+<div class="card"><h2>T5 - Charts + Outliers (1.5 x IQR, Inclusive Quartiles)</h2>
+<label>Select Column:</label><select id="chartColumn" onchange="updateOutliersAndCharts()"></select>
+<div id="outlierInfo"></div>
+<div class="grid">
+<div><h3>With Outliers</h3><div class="chart-wrap"><canvas id="chartWith"></canvas></div></div>
+<div><h3>Without Outliers</h3><div class="chart-wrap"><canvas id="chartWithout"></canvas></div></div>
+</div>
+</div>
+<div class="card"><h2>T6 - Export + Change Log</h2>
+<button class="green" onclick="exportCleaned()">⬇ Export Cleaned CSV</button>
+<button class="green" onclick="exportChangeLog()">⬇ Export Change Log CSV</button>
+<button class="grey" onclick="exportOriginalInfo()">Show Original File Info</button>
+<p id="exportStatus"></p>
+<table id="logTable"></table>
+</div>
+<div class="card"><h2>📋 Data Table</h2><div id="tableInfo"></div><table id="dataTable"></table></div>
+</div>
+</div>
+<script>
+let rawData=[], filteredData=[], headers=[], changeLog=[], originalCount=0, originalHeaders=[];
+let chartWith=null, chartWithout=null, sortCol=null, sortAsc=true;
+document.getElementById('csvFile').addEventListener('change', handleFileUpload);
+function parseCSVLine(line){
+  let out=[], cur='', inQ=false;
+  for(let i=0;i<line.length;i++){let c=line[i];
+    if(c=='"'){ if(inQ && line[i+1]=='"'){cur+='"'; i++;} else inQ=!inQ; }
+    else if(c==',' && !inQ){out.push(cur); cur='';}
+    else cur+=c;
+  } out.push(cur); return out.map(v=>v.trim());
+}
+function handleFileUpload(e){
+  let file=e.target.files[0]; if(!file) return;
+  let r=new FileReader();
+  r.onload=function(ev){ parseCSV(ev.target.result, file.name); document.getElementById('analysisSection').style.display='block'; };
+  r.readAsText(file);
+}
+function parseCSV(text, fname){
+  let lines=text.split(/\r?\n/).filter(l=>l.trim()!=='');
+  headers=parseCSVLine(lines[0]); originalHeaders=[...headers]; originalCount=lines.length-1;
+  rawData=lines.slice(1).map((line,idx)=>{
+    let vals=parseCSVLine(line); let row={_id:idx+1};
+    headers.forEach((h,i)=> row[h]=vals[i]!==undefined?vals[i]:'');
+    return row;
+  });
+  filteredData=[...rawData]; changeLog=[];
+  document.getElementById('summary').innerHTML=`<span class="badge">File: ${fname}</span> <span class="badge">Rows: ${rawData.length}</span> <span class="badge">Columns: ${headers.length}</span>`;
+  buildAll();
+}
+function inferType(h){
+  let vals=rawData.map(r=>r[h]).filter(v=>v!==''&&v!=null).slice(0,20);
+  if(vals.length===0) return 'Empty / Text';
+  let num=vals.filter(v=>!isNaN(Number(v))&&v.trim()!=='').length;
+  if(num/vals.length>=0.8) return 'Number';
+  let date=vals.filter(v=>!isNaN(Date.parse(v))).length;
+  if(date/vals.length>=0.8) return 'Date';
+  return 'Text';
+}
+function buildAll(){
+  let types=headers.map(h=>`<span class="badge">${h}: ${inferType(h)}</span>`).join(' ');
+  document.getElementById('colTypes').innerHTML='<h3>Column Types</h3>'+types;
+  document.getElementById('overview').innerHTML=`<p><b>Rows:</b> ${rawData.length} | <b>Columns:</b> ${headers.length} | <b>Column Names:</b> ${headers.join(', ')}</p>`;
+  let fc=document.getElementById('filterColumn'); fc.innerHTML='<option value="">-- Select --</option>'+headers.map(h=>`<option>${h}</option>`).join('');
+  let sc=document.getElementById('statColumn'); sc.innerHTML=headers.map(h=>`<option>${h}</option>`).join('');
+  let cc=document.getElementById('chartColumn'); cc.innerHTML=headers.map(h=>`<option>${h}</option>`).join('');
+  buildQuality(); displayStats(); updateOutliersAndCharts(); displayTable(filteredData); renderLog();
+}
+function applySearchFilter(){
+  let q=document.getElementById('searchBox').value.toLowerCase();
+  if(!q){ filteredData=[...rawData]; } else { filteredData=rawData.filter(r=> headers.some(h=> String(r[h]).toLowerCase().includes(q))); }
+  displayTable(filteredData);
+}
+function applyFilter(){
+  let col=document.getElementById('filterColumn').value, txt=document.getElementById('filterValue').value.trim();
+  if(!col||!txt){ document.getElementById('filterStatus').textContent='Select column + value'; return; }
+  let m=txt.match(/^([<>=]+)\s*(-?\d+(\.\d+)?)$/);
+  filteredData=rawData.filter(r=>{
+    if(m){ let op=m[1], cv=parseFloat(m[2]), v=parseFloat(r[col]); if(isNaN(v)) return false;
+      if(op=='>') return v>cv; if(op=='<') return v<cv; if(op=='>=') return v>=cv; if(op=='<=') return v<=cv; if(op=='='||op=='==') return v===cv;
+    }
+    return String(r[col]).toLowerCase().includes(txt.toLowerCase());
+  });
+  displayTable(filteredData);
+  document.getElementById('filterStatus').textContent=`Filter applied: ${filteredData.length} records remain.`;
+}
+function resetData(){ filteredData=[...rawData]; document.getElementById('searchBox').value=''; document.getElementById('filterValue').value=''; displayTable(filteredData); }
+function buildQuality(){
+  let missing=0, missingBy={}; headers.forEach(h=>{ let c=rawData.filter(r=>r[h]===''||r[h]==null).length; missingBy[h]=c; missing+=c; });
+  let seen=new Set(), dups=0; rawData.forEach(r=>{ let k=headers.map(h=>r[h]).join('||'); if(seen.has(k)) dups++; else seen.add(k); });
+  let idCol=headers.find(h=>/id/i.test(h))||headers[0];
+  let invalid=rawData.filter(r=>{ let v=String(r[idCol]); return v===''||/[^A-Za-z0-9\-_]/.test(v); }).length;
+  document.getElementById('quality').innerHTML=`<p><b>Missing values total:</b> ${missing} | <b>Exact duplicate rows:</b> ${dups} | <b>Possible invalid IDs in [${idCol}]:</b> ${invalid}</p><p><b>Missing by column:</b> ${headers.map(h=>`${h}: ${missingBy[h]}`).join(' | ')}</p>`;
+}
+function logChange(rowId, col, oldV, newV, method, reason){
+  changeLog.push({rowId,col,oldV,newV,method,reason});
+  renderLog();
+}
+function autoFix(){
+  let before=rawData.length;
+  let seen=new Set(), kept=[];
+  rawData.forEach(r=>{ let k=headers.map(h=>r[h]).join('||'); if(seen.has(k)){ logChange(r._id,'ALL ROW',k,'REMOVED','Auto-Fix','Exact duplicate'); } else { seen.add(k); kept.push(r); } });
+  rawData=kept;
+  headers.forEach(h=>{
+    if(inferType(h)==='Number'){
+      let vals=rawData.map(r=>parseFloat(r[h])).filter(v=>!isNaN(v)).sort((a,b)=>a-b);
+      if(vals.length){ let med=medianCalc(vals);
+        rawData.forEach(r=>{ if(r[h]===''){ logChange(r._id,h,'',med,'Auto-Fix','Filled missing with median'); r[h]=String(med); } });
+      }
+    }
+  });
+  filteredData=[...rawData]; buildQuality(); displayStats(); updateOutliersAndCharts(); displayTable(filteredData);
+  document.getElementById('beforeAfter').textContent=`Before: ${before} rows | After: ${rawData.length} rows | Change log entries: ${changeLog.length}`;
+}
+function showBeforeAfter(){
+  document.getElementById('beforeAfter').innerHTML=`<b>Original rows:</b> ${originalCount} | <b>Current rows:</b> ${rawData.length} | <b>Original columns:</b> ${originalHeaders.join(', ')} | <b>Changes logged:</b> ${changeLog.length}. Original file is NOT overwritten - export creates a NEW file.`;
+}
+function medianCalc(sorted){ let n=sorted.length; if(n%2===1) return sorted[Math.floor(n/2)]; return (sorted[n/2-1]+sorted[n/2])/2; }
+function modeCalc(vals){ let m={}, best=null, bestC=0; vals.forEach(v=>{ m[v]=(m[v]||0)+1; if(m[v]>bestC){bestC=m[v]; best=v;} }); return bestC>1?`${best} (appears ${bestC}x)`:'No mode / all unique'; }
+function displayStats(){
+  let col=document.getElementById('statColumn').value; if(!col) return;
+  let vals=rawData.map(r=>parseFloat(r[col])).filter(v=>!isNaN(v));
+  if(vals.length===0){ document.getElementById('statsOutput').innerHTML=`<p>${col} is not numeric. Pick a numeric column.</p>`; return; }
+  let sorted=[...vals].sort((a,b)=>a-b);
+  let count=vals.length, total=vals.reduce((a,b)=>a+b,0), mean=total/count, median=medianCalc(sorted), min=Math.min(...vals), max=Math.max(...vals), range=max-min;
+  let variance=vals.reduce((a,v)=>a+(v-mean)**2,0)/count; let popSD=Math.sqrt(variance);
+  document.getElementById('statsOutput').innerHTML=`<ul><li><b>Column:</b> ${col}</li><li><b>Count:</b> ${count}</li><li><b>Total:</b> ${total.toFixed(2)}</li><li><b>Mean:</b> ${mean.toFixed(2)}</li><li><b>Median:</b> ${median}</li><li><b>Mode:</b> ${modeCalc(vals)}</li><li><b>Min:</b> ${min}</li><li><b>Max:</b> ${max}</li><li><b>Range:</b> ${range}</li><li><b>Population Std Dev:</b> ${popSD.toFixed(2)}</li></ul>`;
+}
+function quartileInclusive(sorted, q){
+  let n=sorted.length;
+  let pos=(n-1)*q; let base=Math.floor(pos), rest=pos-base;
+  if(sorted[base+1]!==undefined) return sorted[base]+rest*(sorted[base+1]-sorted[base]);
+  return sorted[base];
+}
+function updateOutliersAndCharts(){
+  let col=document.getElementById('chartColumn').value; if(!col) return;
+  let vals=rawData.map(r=>parseFloat(r[col])).filter(v=>!isNaN(v)).sort((a,b)=>a-b);
+  if(vals.length===0){ document.getElementById('outlierInfo').innerHTML='Not numeric.'; return; }
+  let q1=quartileInclusive(vals,0.25), q3=quartileInclusive(vals,0.75), iqr=q3-q1;
+  let lower=q1-1.5*iqr, upper=q3+1.5*iqr;
+  let outliers=vals.filter(v=>v<lower||v>upper);
+  let without=vals.filter(v=>v>=lower&&v<=upper);
+  document.getElementById('outlierInfo').innerHTML=`<p><b>Q1:</b> ${q1.toFixed(2)} | <b>Q3:</b> ${q3.toFixed(2)} | <b>IQR:</b> ${iqr.toFixed(2)} | <b>Lower fence:</b> ${lower.toFixed(2)} | <b>Upper fence:</b> ${upper.toFixed(2)} | <b>Outliers:</b> ${outliers.length} | <b>Without outliers count:</b> ${without.length}</p>`;
+  rawData.forEach(r=>{ let v=parseFloat(r[col]); r._outlier = !isNaN(v) && (v<lower||v>upper); });
+  drawChart('chartWith', vals, col+' - With Outliers');
+  drawChart('chartWithout', without, col+' - Without Outliers');
+  displayTable(filteredData);
+}
+function drawChart(canvasId, values, label){
+  let ctx=document.getElementById(canvasId).getContext('2d');
+  if(canvasId==='chartWith' && chartWith) chartWith.destroy();
+  if(canvasId==='chartWithout' && chartWithout) chartWithout.destroy();
+  let chart=new Chart(ctx,{type:'bar',data:{labels:values.map((v,i)=>i+1),datasets:[{label:label,data:values,backgroundColor:'#007bff'}]},options:{responsive:true,maintainAspectRatio:false,scales:{x:{display:false},y:{beginAtZero:true}}}});
+  if(canvasId==='chartWith') chartWith=chart; else chartWithout=chart;
+}
+function sortBy(col){
+  if(sortCol===col) sortAsc=!sortAsc; else { sortCol=col; sortAsc=true; }
+  filteredData.sort((a,b)=>{ let av=a[col], bv=b[col]; let an=parseFloat(av), bn=parseFloat(bv); if(!isNaN(an)&&!isNaN(bn)) return sortAsc?an-bn:bn-an; return sortAsc?String(av).localeCompare(String(bv)):String(bv).localeCompare(String(av)); });
+  displayTable(filteredData);
+}
+function displayTable(data){
+  let t=document.getElementById('dataTable'); document.getElementById('tableInfo').textContent=`Showing ${data.length} of ${rawData.length} rows. Click header to sort. Click row for details. Click cell to edit.`;
+  let html='<tr>'+headers.map(h=>`<th onclick="sortBy('${h}')">${h} ↕</th>`).join('')+'</tr>';
+  data.slice(0,200).forEach(r=>{
+    html+=`<tr class="${r._outlier?'outlier':''}" onclick="showDetail(${r._id})">`+headers.map(h=>`<td contenteditable="true" onblur="editCell(${r._id},'${h}',this.innerText)">${r[h]}</td>`).join('')+'</tr>';
+  });
+  t.innerHTML=html;
+}
+function showDetail(id){
+  let r=rawData.find(x=>x._id===id); if(!r) return;
+  document.getElementById('detailBox').textContent=headers.map(h=>`${h}: ${r[h]}`).join('\n');
+}
+function editCell(id, col, newVal){
+  let r=rawData.find(x=>x._id===id); if(!r) return;
+  let old=r[col]; if(String(old)===String(newVal)) return;
+  r[col]=newVal; logChange(id,col,old,newVal,'Manual Edit','Fixed by user in table'); buildQuality();
+}
+function renderLog(){
+  let t=document.getElementById('logTable');
+  if(changeLog.length===0){ t.innerHTML='<tr><td>No changes yet.</td></tr>'; return; }
+  t.innerHTML='<tr><th>Row ID</th><th>Column</th><th>Old Value</th><th>New Value</th><th>Method</th><th>Reason</th></tr>'+changeLog.map(c=>`<tr><td>${c.rowId}</td><td>${c.col}</td><td>${c.oldV}</td><td>${c.newV}</td><td>${c.method}</td><td>${c.reason}</td></tr>`).join('');
+}
+function toCSV(rows){
+  let lines=[headers.join(',')];
+  rows.forEach(r=>{ lines.push(headers.map(h=>`"${String(r[h]).replace(/"/g,'""')}"`).join(',')); });
+  return lines.join('\n');
+}
+function download(filename, text){ let a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([text],{type:'text/csv'})); a.download=filename; a.click(); }
+function exportCleaned(){ download('Cleaned_Data.csv', toCSV(rawData)); document.getElementById('exportStatus').textContent='Cleaned CSV exported. Original file unchanged.'; }
+function exportChangeLog(){ let csv='Row ID,Column,Old Value,New Value,Method,Reason\n'+changeLog.map(c=>`${c.rowId},"${c.col}","${c.oldV}","${c.newV}","${c.method}","${c.reason}"`).join('\n'); download('Change_Log.csv', csv); document.getElementById('exportStatus').textContent='Change Log exported.'; }
+function exportOriginalInfo(){ document.getElementById('exportStatus').textContent=`Original: ${originalCount} rows, columns: ${originalHeaders.join(', ')} - kept safe, never overwritten.`; }
+</script>
+</body>
+</html>
